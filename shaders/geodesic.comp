@@ -1,0 +1,361 @@
+
+#version 430 core
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba16f, binding = 0) uniform writeonly image2D outputImage;
+
+uniform vec3 uCameraPos;
+uniform vec3 uCameraRight;
+uniform vec3 uCameraUp;
+uniform vec3 uCameraForward;
+
+uniform float uAspectRatio;
+uniform float uTanHalfFov;
+uniform float uTime;
+uniform int uShowGrid;
+
+const float PI = 3.14159265359;
+const float RS = 1.0;
+const int MAX_STEPS = 440;
+
+float hash31(vec3 p)
+{
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+float noise3(vec3 p)
+{
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+
+    float a = hash31(i);
+    float b = hash31(i + vec3(1,0,0));
+    float c = hash31(i + vec3(0,1,0));
+    float d = hash31(i + vec3(1,1,0));
+
+    float e = hash31(i + vec3(0,0,1));
+    float f1 = hash31(i + vec3(1,0,1));
+    float g = hash31(i + vec3(0,1,1));
+    float h = hash31(i + vec3(1,1,1));
+
+    return mix(
+        mix(mix(a,b,f.x),mix(c,d,f.x),f.y),
+        mix(mix(e,f1,f.x),mix(g,h,f.x),f.y),
+        f.z
+    );
+}
+
+float fbm(vec3 p)
+{
+    float value = 0.0;
+    float amplitude = 0.5;
+
+    for (int i = 0; i < 4; i++)
+    {
+        value += noise3(p) * amplitude;
+        p *= 2.03;
+        amplitude *= 0.5;
+    }
+
+    return value;
+}
+
+vec3 background(vec3 direction)
+{
+    float nebula = fbm(direction * 8.0);
+    float clouds = fbm(direction * 19.0 + 4.0);
+
+    vec3 deepBlue = vec3(0.008, 0.012, 0.035);
+    vec3 purple = vec3(0.045, 0.012, 0.095);
+    vec3 blue = vec3(0.012, 0.055, 0.12);
+
+    vec3 color = mix(
+        deepBlue,
+        purple,
+        smoothstep(0.3, 0.8, nebula)
+    );
+
+    color = mix(
+        color,
+        blue,
+        smoothstep(0.62, 0.9, clouds) * 0.5
+    );
+
+    float stars = hash31(floor(direction * 520.0));
+
+    if (stars > 0.9978)
+    {
+        float brightness = pow(
+            (stars - 0.9978) / 0.0022,
+            2.0
+        );
+
+        vec3 starColor = mix(
+            vec3(0.65, 0.75, 1.0),
+            vec3(1.0, 0.82, 0.62),
+            hash31(direction * 120.0)
+        );
+
+        color += starColor * brightness * 2.0;
+    }
+
+    return color;
+}
+
+vec3 diskEmission(float radius, float angle, vec3 ray)
+{
+    float radial = clamp(
+        (radius - 1.45) / (6.0 - 1.45),
+        0.0,
+        1.0
+    );
+
+    float temperature = 1.0 - radial;
+
+    vec3 innerColor = vec3(1.0, 0.91, 0.72);
+    vec3 middleColor = vec3(1.0, 0.31, 0.065);
+    vec3 outerColor = vec3(0.22, 0.025, 0.012);
+
+    vec3 color = mix(
+        middleColor,
+        innerColor,
+        smoothstep(0.25, 0.95, temperature)
+    );
+
+    color = mix(
+        color,
+        outerColor,
+        smoothstep(0.55, 1.0, radial)
+    );
+
+    // Differential rotation: inner regions orbit faster.
+    float angularSpeed = 0.85 / pow(max(radius, 1.0), 1.5);
+    float flowingAngle = angle - uTime * angularSpeed;
+
+    // Animated turbulent structures.
+    vec3 turbulencePosition = vec3(
+        cos(flowingAngle) * radius * 3.0,
+        sin(flowingAngle) * radius * 3.0,
+        uTime * 0.12
+    );
+
+    float turbulence = fbm(turbulencePosition);
+
+    float spiral = sin(
+        flowingAngle * 5.0 - radius * 2.5
+    );
+
+    float structure = 0.65
+        + turbulence * 0.65
+        + spiral * 0.12;
+
+    // Orbiting hot spots.
+    float hotspotAngle = flowingAngle * 2.0
+        + radius * 0.8;
+
+    float hotspot = pow(
+        max(0.0, sin(hotspotAngle)),
+        12.0
+    );
+
+    structure += hotspot * 0.75;
+
+    // Approximate orbital velocity and Doppler beaming.
+    vec3 tangent = normalize(vec3(
+        -sin(angle),
+        0.0,
+        cos(angle)
+    ));
+
+    float orbitalVelocity = min(
+        0.48,
+        sqrt(0.5 / max(radius, 1.1))
+    );
+
+    vec3 observerDirection = normalize(-ray);
+
+    float beta = dot(tangent, observerDirection)
+        * orbitalVelocity;
+
+    float gamma = inversesqrt(
+        max(0.1, 1.0 - orbitalVelocity * orbitalVelocity)
+    );
+
+    float doppler = 1.0 / max(
+        0.35,
+        gamma * (1.0 - beta)
+    );
+
+    float beaming = pow(doppler, 2.5);
+
+    // Approximate gravitational redshift.
+    float redshift = sqrt(
+        max(0.12, 1.0 - 1.0 / max(radius, 1.02))
+    );
+
+    color *= beaming * redshift;
+    color *= max(structure, 0.08);
+
+    return color;
+}
+
+vec3 traceRay(vec3 origin, vec3 direction)
+{
+    vec3 position = origin;
+    vec3 ray = normalize(direction);
+
+    vec3 emission = vec3(0.0);
+
+    float photonGlow = 0.0;
+    bool captured = false;
+
+    for (int i = 0; i < MAX_STEPS; i++)
+    {
+        float radius = length(position);
+
+        if (radius < 1.015)
+        {
+            captured = true;
+            break;
+        }
+
+        if (radius > 28.0)
+            break;
+
+        float stepSize = clamp(
+            0.018 + radius * 0.0045,
+            0.018,
+            0.13
+        );
+
+        vec3 previousPosition = position;
+
+        position += ray * stepSize;
+
+        // Accretion disk crossing.
+        if (previousPosition.y * position.y <= 0.0)
+        {
+            float denominator =
+                previousPosition.y - position.y;
+
+            if (abs(denominator) > 0.00001)
+            {
+                float t = previousPosition.y / denominator;
+
+                vec3 crossing = mix(
+                    previousPosition,
+                    position,
+                    t
+                );
+
+                float diskRadius = length(crossing.xz);
+
+                if (diskRadius > 1.45 && diskRadius < 6.0)
+                {
+                    float angle = atan(
+                        crossing.z,
+                        crossing.x
+                    );
+
+                    float edge = smoothstep(
+                        1.45, 1.7, diskRadius
+                    ) * (1.0 - smoothstep(
+                        5.5, 6.0, diskRadius
+                    ));
+
+                    vec3 disk = diskEmission(
+                        diskRadius,
+                        angle,
+                        ray
+                    );
+
+                    emission += disk * edge * 0.48;
+                }
+            }
+        }
+
+        // Approximate gravitational deflection.
+        vec3 radial = position / max(radius, 0.0001);
+
+        vec3 perpendicular = radial
+            - ray * dot(radial, ray);
+
+        float gravity = 1.5 * RS
+            / max(radius * radius, 0.001);
+
+        ray = normalize(
+            ray - perpendicular * gravity * stepSize
+        );
+
+        // Multiple layers of photon-sphere glow.
+        float photonDistance = abs(radius - 1.5);
+
+        photonGlow += exp(
+            -photonDistance * 20.0
+        ) * stepSize * 0.035;
+
+        photonGlow += exp(
+            -photonDistance * 55.0
+        ) * stepSize * 0.018;
+    }
+
+    vec3 result = emission;
+
+    if (!captured)
+        result += background(ray);
+
+    result += vec3(1.0, 0.52, 0.22) * photonGlow;
+
+    if (uShowGrid == 1 && !captured)
+    {
+        float grid = 1.0 - smoothstep(
+            0.015,
+            0.045,
+            abs(position.y)
+        );
+
+        result += vec3(0.05, 0.35, 0.85)
+            * grid * 0.12;
+    }
+
+    return result;
+}
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(outputImage);
+
+    if (pixel.x >= size.x || pixel.y >= size.y)
+        return;
+
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+
+    vec2 screen = uv * 2.0 - 1.0;
+
+    screen.x *= uAspectRatio;
+    screen.y = -screen.y;
+
+    vec3 direction = normalize(
+        uCameraForward
+        + uCameraRight * screen.x * uTanHalfFov
+        + uCameraUp * screen.y * uTanHalfFov
+    );
+
+    vec3 color = traceRay(uCameraPos, direction);
+
+    // Filmic-style tone mapping.
+    color = max(color, vec3(0.0));
+    color = color / (vec3(1.0) + color);
+
+    color = pow(color, vec3(1.0 / 2.2));
+
+    imageStore(
+        outputImage,
+        pixel,
+        vec4(color, 1.0)
+    );
+}
