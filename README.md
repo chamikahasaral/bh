@@ -66,7 +66,7 @@ sudo apt install build-essential cmake pkg-config \
 Clone the repository:
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/black-hole-simulator.git
+git clone https://github.com/chamikahasaral/bh.git
 
 cd black-hole-simulator
 ```
